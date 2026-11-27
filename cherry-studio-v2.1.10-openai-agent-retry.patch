@@ -1,0 +1,518 @@
+--- a/src/main/ai/runtime/aiSdk/params/agentOpenAiRetry.ts
++++ b/src/main/ai/runtime/aiSdk/params/agentOpenAiRetry.ts
+@@ -0,0 +1,137 @@
++const STOP_HEADER = 'x-cherry-agent-retry-stop'
++const MAX_RETRIES = 3
++const MAX_DELAY_MS = 30_000
++const MAX_RETRY_MS = 60_000
++
++async function errorCode(
++  response: Response,
++  timeoutMs: number,
++  signal?: AbortSignal | null
++): Promise<{ code?: string; complete: boolean }> {
++  const body = response.clone().body
++  if (!body) return { complete: true }
++  const reader = body.getReader()
++  let interrupted = false
++  const cancel = () => {
++    interrupted = true
++    void reader.cancel().catch(() => {})
++  }
++  const timer = setTimeout(cancel, Math.max(0, Math.min(2000, timeoutMs)))
++  signal?.addEventListener('abort', cancel, { once: true })
++  let size = 0
++  const parts: Uint8Array[] = []
++  try {
++    while (true) {
++      const { done, value } = await reader.read()
++      if (done) break
++      size += value.byteLength
++      if (size > 65_536) return { complete: false }
++      parts.push(value)
++    }
++    if (interrupted) return { complete: false }
++    const bytes = new Uint8Array(size)
++    let offset = 0
++    for (const part of parts) {
++      bytes.set(part, offset)
++      offset += part.length
++    }
++    try {
++      const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { error?: { code?: unknown } }
++      return { code: typeof parsed.error?.code === 'string' ? parsed.error.code : undefined, complete: true }
++    } catch {
++      return { complete: true }
++    }
++  } catch {
++    return { complete: false }
++  } finally {
++    clearTimeout(timer)
++    signal?.removeEventListener('abort', cancel)
++    void reader.cancel().catch(() => {})
++  }
++}
++
++function retryDelay(response: Response, attempt: number): number {
++  const header = response.headers.get('retry-after')
++  if (header !== null) {
++    const seconds = Number(header)
++    const date = Date.parse(header)
++    const delay = header.trim() && Number.isFinite(seconds) ? seconds * 1000 : date - Date.now()
++    if (Number.isFinite(delay) && delay >= 0) return delay + Math.random() * 100
++  }
++  return Math.min(1000 * 2 ** attempt + Math.random() * 250, MAX_DELAY_MS)
++}
++
++async function wait(ms: number, signal?: AbortSignal | null): Promise<void> {
++  signal?.throwIfAborted()
++  await new Promise<void>((resolve, reject) => {
++    const timer = setTimeout(() => {
++      signal?.removeEventListener('abort', abort)
++      resolve()
++    }, ms)
++    const abort = () => {
++      clearTimeout(timer)
++      signal?.removeEventListener('abort', abort)
++      reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'))
++    }
++    signal?.addEventListener('abort', abort, { once: true })
++  })
++}
++
++function stoppedResponse(message: string): Response {
++  return Response.json(
++    { error: { message, type: 'rate_limit_error' } },
++    { status: 429, headers: { [STOP_HEADER]: '1' } }
++  )
++}
++
++/** Retry only an explicit pre-stream OpenAI rate limit, retaining the configured transport. */
++export function createAgentOpenAiRetryFetch(baseFetch: typeof globalThis.fetch): typeof globalThis.fetch {
++  return async (input, init) => {
++    let deadline: number | undefined
++    for (let attempt = 0; ; attempt++) {
++      let response: Response
++      if (deadline === undefined) {
++        response = await baseFetch(input, init)
++      } else {
++        const remaining = deadline - performance.now()
++        if (remaining <= 0) return stoppedResponse('OpenAI rate limit retry deadline reached')
++        const timeout = new AbortController()
++        const timer = setTimeout(() => timeout.abort(), remaining)
++        const signal = init?.signal ? AbortSignal.any([init.signal, timeout.signal]) : timeout.signal
++        try {
++          response = await baseFetch(input, { ...init, signal })
++        } catch (error) {
++          init?.signal?.throwIfAborted()
++          if (timeout.signal.aborted) return stoppedResponse('OpenAI rate limit retry deadline reached')
++          throw error
++        } finally {
++          clearTimeout(timer)
++        }
++      }
++      if (response.status !== 429) return response
++      deadline ??= performance.now() + MAX_RETRY_MS
++      const parsed = await errorCode(response, deadline - performance.now(), init?.signal)
++      init?.signal?.throwIfAborted()
++      if (!parsed.complete) {
++        void response.body?.cancel().catch(() => {})
++        return stoppedResponse('OpenAI returned an incomplete or oversized HTTP 429 response')
++      }
++      const delay = retryDelay(response, attempt)
++      const canReplay = !(input instanceof Request) && typeof init?.body === 'string'
++      if (
++        parsed.code === 'rate_limit_exceeded' &&
++        canReplay &&
++        attempt < MAX_RETRIES &&
++        delay <= MAX_DELAY_MS &&
++        performance.now() + delay <= deadline
++      ) {
++        void response.body?.cancel().catch(() => {})
++        await wait(delay, init?.signal)
++        continue
++      }
++      const headers = new Headers(response.headers)
++      headers.set(STOP_HEADER, '1')
++      return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
++    }
++  }
++}
+--- a/src/main/ai/runtime/aiSdk/params/buildAgentParams.ts
++++ b/src/main/ai/runtime/aiSdk/params/buildAgentParams.ts
+@@ -3,6 +3,7 @@
+ 
+ import { application } from '@application'
+ import type { AiPlugin } from '@cherrystudio/ai-core'
++import type { TokenUsageSource } from '@cherrystudio/analytics-client'
+ import { assistantDataService } from '@data/services/AssistantService'
+ import { projectRuntimeReasoning, providerRegistryService } from '@data/services/ProviderRegistryService'
+ import { topicService } from '@data/services/TopicService'
+@@ -73,6 +74,7 @@
+ import { normalizeRequestedSelection, resolveReasoningInvocation } from '../../../utils/reasoningSerializers'
+ import { createToolCallLimitStopCondition } from '../loop/toolLoopTermination'
+ import type { AgentLoopHooks, AgentOptions } from '../loop/types'
++import { createAgentOpenAiRetryFetch } from './agentOpenAiRetry'
+ import { assembleSystemPrompt } from './assembleSystemPrompt'
+ import { buildTelemetry } from './buildTelemetry'
+ import { resolveCapabilities } from './capabilities'
+@@ -100,6 +102,7 @@
+     messages?: UIMessage[]
+     /** Raw-path surviving context from the chat provider (see AiStreamRequest.retainedContext). */
+     retainedContext?: RetainedContext
++    tokenUsageSource?: TokenUsageSource
+   }
+   signal: AbortSignal | undefined
+   provider: Provider
+@@ -138,6 +141,18 @@
+     resolvedEndpoint,
+     request.apiKeyOverride
+   )
++  let officialOpenAi = false
++  try {
++    const settings = sdkConfig.providerSettings
++    const url = new URL('baseURL' in settings ? (settings.baseURL ?? '') : '')
++    officialOpenAi =
++      url.protocol === 'https:' && url.hostname === 'api.openai.com' && !url.port && !url.username && !url.password
++  } catch {
++    // An invalid or missing base URL is not the official OpenAI endpoint.
++  }
++  if (request.contextOwner === 'caller' && request.tokenUsageSource === 'agent' && officialOpenAi) {
++    sdkConfig.providerSettings.fetch = createAgentOpenAiRetryFetch(sdkConfig.providerSettings.fetch ?? globalThis.fetch)
++  }
+   applyHttpTrace(sdkConfig.providerSettings, {
+     topicId: request.conversation.topicId,
+     modelName: model.name ?? model.id
+--- a/src/shared/ai/providerError.ts
++++ b/src/shared/ai/providerError.ts
+@@ -177,7 +177,10 @@
+       url: '',
+       requestBodyValues: null,
+       statusCode: value.statusCode ?? null,
+-      responseHeaders: null,
++      responseHeaders:
++        value.statusCode === 429 && value.responseHeaders?.['x-cherry-agent-retry-stop'] === '1'
++          ? { 'x-cherry-agent-retry-stop': '1' }
++          : null,
+       responseBody: null,
+       isRetryable: value.isRetryable,
+       data: null
+--- a/src/main/features/apiGateway/errors.ts
++++ b/src/main/features/apiGateway/errors.ts
+@@ -245,7 +245,7 @@
+  * `DataApiError`s into the Anthropic envelope; delegates provider/runtime errors
+  * to `transformAnthropicError`.
+  */
+-export function anthropicErrorHandler({ code, error, status }: GatewayErrorContext) {
++export function anthropicErrorHandler({ code, error, status, set }: GatewayErrorContext) {
+   if (code === 'VALIDATION') {
+     return status(400, anthropicEnvelope('invalid_request_error', messageOf(error, 'Invalid request parameters')))
+   }
+@@ -261,6 +261,10 @@
+ 
+   logger.error('API gateway request error', { code, error })
+   const { statusCode, errorResponse } = transformAnthropicError(error)
++  const headers = (error as { responseHeaders?: Record<string, string> } | null)?.responseHeaders
++  if (statusCode === 429 && headers?.['x-cherry-agent-retry-stop'] === '1') {
++    set.headers['x-should-retry'] = 'false'
++  }
+   return status(statusCode, errorResponse)
+ }
+ 
+--- a/src/main/ai/runtime/aiSdk/params/__tests__/agentOpenAiRetry.test.ts
++++ b/src/main/ai/runtime/aiSdk/params/__tests__/agentOpenAiRetry.test.ts
+@@ -0,0 +1,167 @@
++import { describe, expect, it, vi } from 'vitest'
++
++import { createAgentOpenAiRetryFetch } from '../agentOpenAiRetry'
++
++const request = { method: 'POST', body: '{"model":"test"}' }
++const error = (code: string, retryAfter = '0') =>
++  Response.json({ error: { code, message: code } }, { status: 429, headers: { 'retry-after': retryAfter } })
++
++describe('work agent OpenAI retries', () => {
++  it('retries an explicit temporary limit only after the server delay', async () => {
++    vi.useFakeTimers()
++    vi.spyOn(Math, 'random').mockReturnValue(0)
++    try {
++      const base = vi
++        .fn()
++        .mockResolvedValueOnce(error('rate_limit_exceeded', '2'))
++        .mockResolvedValueOnce(new Response('ok'))
++      const promise = createAgentOpenAiRetryFetch(base)('https://api.openai.com/v1/responses', request)
++      await vi.advanceTimersByTimeAsync(1999)
++      expect(base).toHaveBeenCalledTimes(1)
++      await vi.advanceTimersByTimeAsync(1)
++      expect(await (await promise).text()).toBe('ok')
++      expect(base).toHaveBeenCalledTimes(2)
++    } finally {
++      vi.restoreAllMocks()
++      vi.useRealTimers()
++    }
++  })
++
++  it.each(['insufficient_quota', 'unknown'])('stops on %s without retrying', async (code) => {
++    const base = vi.fn().mockResolvedValue(error(code))
++    const response = await createAgentOpenAiRetryFetch(base)('https://api.openai.com/v1/responses', request)
++    expect(response.status).toBe(429)
++    expect(response.headers.get('x-cherry-agent-retry-stop')).toBe('1')
++    expect(await response.json()).toEqual({ error: { code, message: code } })
++    expect(base).toHaveBeenCalledTimes(1)
++  })
++
++  it('does not retry earlier than a server delay above the limit', async () => {
++    const base = vi.fn().mockResolvedValue(error('rate_limit_exceeded', '120'))
++    const response = await createAgentOpenAiRetryFetch(base)('https://api.openai.com/v1/responses', request)
++    expect(response.status).toBe(429)
++    expect(response.headers.get('x-cherry-agent-retry-stop')).toBe('1')
++    expect(base).toHaveBeenCalledTimes(1)
++  })
++
++  it('stops after at most three retries', async () => {
++    vi.useFakeTimers()
++    vi.spyOn(Math, 'random').mockReturnValue(0)
++    try {
++      const base = vi.fn().mockImplementation(() => Promise.resolve(error('rate_limit_exceeded')))
++      const result = createAgentOpenAiRetryFetch(base)('https://api.openai.com/v1/responses', request)
++      await vi.runAllTimersAsync()
++      expect((await result).status).toBe(429)
++      expect(base).toHaveBeenCalledTimes(4)
++    } finally {
++      vi.restoreAllMocks()
++      vi.useRealTimers()
++    }
++  })
++
++  it('does not replay a success stream or retry authentication errors', async () => {
++    const base = vi
++      .fn()
++      .mockResolvedValueOnce(new Response('partial'))
++      .mockResolvedValueOnce(new Response('no', { status: 401 }))
++    const fetch = createAgentOpenAiRetryFetch(base)
++    expect(await (await fetch('https://api.openai.com/v1/responses', request)).text()).toBe('partial')
++    expect((await fetch('https://api.openai.com/v1/responses', request)).status).toBe(401)
++    expect(base).toHaveBeenCalledTimes(2)
++  })
++
++  it('keeps concurrent request retry counters independent', async () => {
++    const counts = new Map<string, number>()
++    const base = vi.fn().mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) => {
++      const key = String(init?.body)
++      const count = (counts.get(key) ?? 0) + 1
++      counts.set(key, count)
++      return count === 1 ? error('rate_limit_exceeded') : new Response(key)
++    })
++    const fetch = createAgentOpenAiRetryFetch(base)
++    const [first, second] = await Promise.all([
++      fetch('https://api.openai.com/v1/responses', { ...request, body: 'first' }),
++      fetch('https://api.openai.com/v1/responses', { ...request, body: 'second' })
++    ])
++    expect(await first.text()).toBe('first')
++    expect(await second.text()).toBe('second')
++    expect(counts.get('first')).toBe(2)
++    expect(counts.get('second')).toBe(2)
++  })
++
++  it('stops waiting for an error body that never completes', async () => {
++    vi.useFakeTimers()
++    try {
++      const body = new ReadableStream({
++        start(controller) {
++          controller.enqueue(new TextEncoder().encode('{'))
++        }
++      })
++      const base = vi.fn().mockResolvedValue(new Response(body, { status: 429 }))
++      const result = createAgentOpenAiRetryFetch(base)('https://api.openai.com/v1/responses', request)
++      await vi.advanceTimersByTimeAsync(2001)
++      const response = await result
++      expect(response.headers.get('x-cherry-agent-retry-stop')).toBe('1')
++      expect(base).toHaveBeenCalledTimes(1)
++      expect(await response.text()).toContain('incomplete')
++    } finally {
++      vi.useRealTimers()
++    }
++  })
++
++  it('leaves a slow first attempt alone before any 429', async () => {
++    vi.useFakeTimers()
++    try {
++      const base = vi
++        .fn()
++        .mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(new Response('ok')), 61_000)))
++      const result = createAgentOpenAiRetryFetch(base)('https://api.openai.com/v1/responses', request)
++      await vi.advanceTimersByTimeAsync(61_000)
++      expect(await (await result).text()).toBe('ok')
++      expect(base).toHaveBeenCalledTimes(1)
++    } finally {
++      vi.useRealTimers()
++    }
++  })
++
++  it('aborts a slow retry at the deadline without timing out the initial request', async () => {
++    vi.useFakeTimers()
++    vi.spyOn(Math, 'random').mockReturnValue(0)
++    try {
++      let calls = 0
++      let retrySignal: AbortSignal | undefined
++      const base = vi.fn().mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
++        calls++
++        if (calls === 1) return Promise.resolve(error('rate_limit_exceeded'))
++        retrySignal = init?.signal ?? undefined
++        return new Promise((_resolve, reject) =>
++          retrySignal?.addEventListener('abort', () => reject(retrySignal?.reason))
++        )
++      })
++      const promise = createAgentOpenAiRetryFetch(base)('https://api.openai.com/v1/responses', request)
++      await vi.advanceTimersByTimeAsync(60_001)
++      const response = await promise
++      expect(retrySignal?.aborted).toBe(true)
++      expect(response.status).toBe(429)
++      expect(response.headers.get('x-cherry-agent-retry-stop')).toBe('1')
++      expect(await response.text()).toContain('deadline')
++      expect(base).toHaveBeenCalledTimes(2)
++    } finally {
++      vi.restoreAllMocks()
++      vi.useRealTimers()
++    }
++  })
++
++  it('cancels the waiting retry when the client aborts', async () => {
++    const controller = new AbortController()
++    const base = vi.fn().mockResolvedValue(error('rate_limit_exceeded', '2'))
++    const result = createAgentOpenAiRetryFetch(base)('https://api.openai.com/v1/responses', {
++      ...request,
++      signal: controller.signal
++    })
++    await new Promise((resolve) => setTimeout(resolve, 20))
++    controller.abort()
++    await expect(result).rejects.toMatchObject({ name: 'AbortError' })
++    expect(base).toHaveBeenCalledTimes(1)
++  })
++})
+--- a/src/main/ai/runtime/aiSdk/params/__tests__/buildAgentParams.test.ts
++++ b/src/main/ai/runtime/aiSdk/params/__tests__/buildAgentParams.test.ts
+@@ -77,6 +77,88 @@
+ })
+ 
+ describe('buildAgentParams provider resolution', () => {
++  it('retries the real AI SDK HTTP request shape used by the work Agent', async () => {
++    const bodies: unknown[] = []
++    const upstream = vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
++      expect(input instanceof Request).toBe(false)
++      bodies.push(init?.body)
++      if (bodies.length === 1)
++        return Response.json(
++          { error: { code: 'rate_limit_exceeded', message: 'busy' } },
++          { status: 429, headers: { 'retry-after': '0' } }
++        )
++      return Response.json({
++        id: 'r1',
++        created: 0,
++        model: 'model',
++        choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }]
++      })
++    })
++    resolveProviderAiSdkConfigMock.mockResolvedValue({
++      config: {
++        providerId: 'openai-compatible',
++        providerSettings: { name: 'test', baseURL: 'https://api.openai.com/v1', fetch: upstream }
++      },
++      credentialReceipt: { attribution: 'unknown' }
++    })
++    const params = await buildAgentParams({
++      request: { conversation: CONVERSATION, contextOwner: 'caller', tokenUsageSource: 'agent' },
++      signal: undefined,
++      provider: makeProvider({ id: 'openai' }),
++      model: makeModel({ providerId: 'openai', apiModelId: 'model' })
++    })
++    const result = await aiCoreGenerateText<AppProviderSettingsMap>(
++      params.sdkConfig.providerId,
++      params.sdkConfig.providerSettings,
++      { model: params.sdkConfig.modelId, prompt: 'hello' }
++    )
++    expect(result.text).toBe('ok')
++    expect(bodies).toHaveLength(2)
++    expect(typeof bodies[0]).toBe('string')
++    expect(bodies[0]).toBe(bodies[1])
++  })
++
++  it.each([
++    ['openai', 'https://api.openai.com/v1', 'caller', 'agent', 2],
++    ['custom-uuid', 'https://api.openai.com/v1', 'caller', 'agent', 2],
++    ['openai', 'https://api.openai.com/v1', 'caller', 'chat', 1],
++    ['openai', 'https://api.openai.com/v1', 'cherry', 'agent', 1],
++    ['another-provider', 'https://other.invalid/v1', 'caller', 'agent', 1],
++    ['openai', 'https://api.openai.com.evil.invalid/v1', 'caller', 'agent', 1],
++    ['openai', 'http://api.openai.com/v1', 'caller', 'agent', 1]
++  ] as const)(
++    'limits automatic retries to the OpenAI work Agent request: %s %s %s %s',
++    async (id, baseURL, contextOwner, tokenUsageSource, calls) => {
++      const upstream = vi
++        .fn()
++        .mockImplementationOnce(() =>
++          Promise.resolve(
++            Response.json({ error: { code: 'rate_limit_exceeded' } }, { status: 429, headers: { 'retry-after': '0' } })
++          )
++        )
++        .mockImplementation(() => Promise.resolve(new Response('ok')))
++      resolveProviderAiSdkConfigMock.mockResolvedValue({
++        config: {
++          providerId: 'openai-compatible',
++          providerSettings: { name: 'test', baseURL, fetch: upstream }
++        },
++        credentialReceipt: { attribution: 'unknown' }
++      })
++      const params = await buildAgentParams({
++        request: { conversation: CONVERSATION, contextOwner, tokenUsageSource },
++        signal: undefined,
++        provider: makeProvider({ id }),
++        model: makeModel({ providerId: id })
++      })
++      const response = await params.sdkConfig.providerSettings.fetch!('https://test.invalid/v1/responses', {
++        method: 'POST',
++        body: '{}'
++      })
++      expect(upstream).toHaveBeenCalledTimes(calls)
++      expect(response.status).toBe(calls === 2 ? 200 : 429)
++    }
++  )
++
+   it('sends only selected MCP guidance to the provider and suppresses it for tool-disabled requests', async () => {
+     const server = { id: 'docs', name: 'Documents', isActive: true, disabledTools: [], disabledAutoApproveTools: [] }
+     const toolId = 'mcp__docs__read'
+--- a/src/main/features/apiGateway/__tests__/errors.http.test.ts
++++ b/src/main/features/apiGateway/__tests__/errors.http.test.ts
+@@ -495,6 +495,33 @@
+   }
+ })
+ 
++it('preserves only the internal stop marker to suppress retries on the final Agent 429', async () => {
++  const upstream = new APICallError({
++    message: 'insufficient_quota',
++    url: 'http://fixture.invalid',
++    requestBodyValues: {},
++    statusCode: 429,
++    responseHeaders: { 'x-cherry-agent-retry-stop': '1', 'x-private': 'secret' }
++  })
++  const serialized = serializeError(upstream)
++  expect(serialized.responseHeaders).toEqual({ 'x-cherry-agent-retry-stop': '1' })
++  active = {
++    test: {
++      id: 'agent-stop',
++      origin: 'serialized provider error',
++      input: () => serialized,
++      status: 429,
++      message: 'insufficient_quota'
++    },
++    format: 'anthropic',
++    mode: 'before-commit'
++  }
++  const response = await fetch(`${baseUrl}/v1/messages`)
++  expect(response.status).toBe(429)
++  expect(response.headers.get('x-should-retry')).toBe('false')
++  expect(await response.text()).not.toContain('secret')
++})
++
+ describe('gateway generation errors over real Elysia/node sockets', () => {
+   for (const dialect of dialects) {
+     for (const mode of ['non-streaming', 'before-commit', 'after-commit'] as const) {
